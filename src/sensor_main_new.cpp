@@ -97,6 +97,15 @@ enum kk : size_t {
   mqtt_password,
   ntp_address,
   sensor_name,
+  termostat1,
+  termostat2,
+  termostat_min,
+  termostat_max,
+  light1,
+  light2,
+  light_on,
+  light_time,
+  light_on_motion,
 };
 
 // Настройки NTP
@@ -168,6 +177,41 @@ char timeStrLastMotion[20];
 bool r1 = false;
 bool r2 = false;
 
+void termostat() {
+  if (termostat1)
+  {
+    if (temperature < termostat_min)
+    {
+      Serial.println("Термостат 1 включен");
+      r1 = true;
+    }
+    else if (temperature > termostat_max)
+    {
+      Serial.println("Термостат 2 включен");
+      r2 = true;
+    }
+    else
+    {
+      Serial.println("Термостаты выключены");
+      r1 = false;
+      r2 = false;
+    }
+  }
+  // Получаем текущее время
+  timeClient.update();
+  String currentTime = timeClient.getFormattedTime();
+  Serial.println("Текущее время: " + currentTime);
+
+  // Проверяем, было ли движение
+  if (motionDetected) {
+    Serial.println("Движение обнаружено!");
+    motionDetected = false; // Сбрасываем флаг после обработки
+    strcpy(timeStrLastMotion, currentTime.c_str());
+    Serial.println("Время последнего движения: " + String(timeStrLastMotion));
+  } else {
+    Serial.println("Движение не обнаружено.");
+  }
+}
 void reconnect() {
   int attempts = 0;
   while (!client.connected()) {
@@ -272,22 +316,9 @@ void build_set(sets::Builder& b) {
     Serial.print(" = ");
     Serial.println(b.build.value);
   }
-  if(WiFi.status() == WL_CONNECTED)
-  {
-    if(b.beginGroup("Данные")){
-      b.Label("lbl_t"_h,    "температура"          , "temp"       );
-      b.Label("lbl_h"_h,    "влажность"            , "humidity"   );
-      b.Label("lbl_l"_h,    "освещенность"         , "light"      );
-      b.Label("lbl_CO2"_h,  "качество воздуха_CO2" , "sens_air"   );
-      b.Label("lbl_tVOC"_h, "качество воздуха_tVOC", "sens_air"   );
-      b.Label("lbl_p_p"_h,  "давление Па"          , "pressure_p" );
-      b.Label("lbl_p_m"_h,  "давление мм рт.ст."   , "pressure_m" );
-      b.Label("lbl_a"_h,    "высота над ур моря"   , "altitude"   );
-      b.Label("lbl_lm"_h,   "последнее движение"   , "last_motion");
-      b.Switch("rel_1"_h,   "relay_1"              , &r1        );
-      b.Switch("rel_2"_h,   "relay_2"              , &r2        );
-    b.endGroup();
-    }
+  if(WiFi.status() == WL_CONNECTED){
+  if (b.beginRow()) {
+    b.Image("", "/kuzia.png");
     if (b.beginMenu("настройки")) {
         // тут тоже могут быть группы
         if (b.beginMenu("WiFi")) {
@@ -303,16 +334,16 @@ void build_set(sets::Builder& b) {
             b.endMenu();
         }
         if (b.beginMenu("MQTT")) {
-            b.Input(kk::mqtt_address     , "mqtt_address"   );
-            b.Input(kk::mqtt_port        , "mqtt_port"      );
-            b.Input(kk::mqtt_username    , "mqtt_username"  );
-            b.Input(kk::mqtt_password    , "mqtt_password"  );
-            b.Input(kk::sensor_name      , "sensor_name"    );
-            if (b.Button("послать текущую инф.=>", sets::Colors::Aqua)) {
-              Serial.println("Mqtt.sending...");
-              sendMQTT();
-            }
-            b.endMenu();
+          b.Input(kk::mqtt_address     , "mqtt_address"   );
+          b.Input(kk::mqtt_port        , "mqtt_port"      );
+          b.Input(kk::mqtt_username    , "mqtt_username"  );
+          b.Input(kk::mqtt_password    , "mqtt_password"  );
+          b.Input(kk::sensor_name      , "sensor_name"    );
+          if (b.Button("послать текущую инф.=>", sets::Colors::Aqua)) {
+            Serial.println("Mqtt.sending...");
+            sendMQTT();
+          }
+          b.endMenu();
         }
         if (b.beginButtons()) {
           if (b.Button("clear & restart", sets::Colors::Red)) {
@@ -326,7 +357,61 @@ void build_set(sets::Builder& b) {
           }
           b.endButtons();  // завершить кнопки
         }
-        b.endMenu();  // не забываем завершить меню
+        if (b.beginMenu("настройка автоматики")) {
+          if (b.beginMenu("термостат")) {
+            b.Label("lbl_l1"_h, "минимальная включения нагрева", "(реле1)", sets::Colors::Green);
+            b.Label("lbl_l2"_h, "максимальная включения охлаждения", "(реле2)", sets::Colors::Green);
+            b.Slider2(kk::termostat_min, kk::termostat_max, "температура", 10, 30, 1, "C");
+            if (b.beginRow()) {
+              b.Switch(kk::termostat1, "реле1(нагрев)");
+              b.Switch(kk::termostat2, "реле2(охлаждение)") ;
+              b.endRow();
+            }
+            b.endMenu();
+          }
+          if (b.beginMenu ("освещение по движению")) {
+            b.Slider(kk::light_on, "включение при освещенности", 0, 200, 1, "Lx");
+            b.Slider(kk::light_time, "длительност освещения", 5, 120, 1, "сек");
+            b.Switch(kk::light_on_motion, "освещение по движению", &r1);
+            if (b.beginRow()) {
+              b.Switch(kk::light1, "реле1");
+              b.Switch(kk::light2, "реле2");
+              b.endRow();
+            }
+            b.endMenu();  // не забываем завершить меню
+          }
+          if (b.beginMenu("включение по времени")) {
+            // тут тоже могут быть группы
+            if (b.beginGroup("Group 3")) {
+              b.Switch("sw1"_h, "switch 1");
+              b.Switch("sw2"_h, "switch 2");
+              b.Switch("sw3"_h, "switch 3");
+              b.endGroup();
+            }
+            // и просто виджеты
+            b.Label("lbl3"_h, "Another label", "Val", sets::Colors::Green);
+            b.Label("lbl4"_h, "Привет", "Val", sets::Colors::Blue);
+            b.endMenu();  // не забываем завершить меню
+          }
+          b.endMenu();  // не забываем завершить меню
+        }
+        b.endMenu();
+    }
+    b.endRow();
+  }
+    if(b.beginGroup("Данные")){
+      b.Label("lbl_t"_h,    "температура"          , "temp"       );
+      b.Label("lbl_h"_h,    "влажность"            , "humidity"   );
+      b.Label("lbl_l"_h,    "освещенность"         , "light"      );
+      b.Label("lbl_CO2"_h,  "качество воздуха_CO2" , "sens_air"   );
+      b.Label("lbl_tVOC"_h, "качество воздуха_tVOC", "sens_air"   );
+      b.Label("lbl_p_p"_h,  "давление Па"          , "pressure_p" );
+      b.Label("lbl_p_m"_h,  "давление мм рт.ст."   , "pressure_m" );
+      b.Label("lbl_a"_h,    "высота над ур моря"   , "altitude"   );
+      b.Label("lbl_lm"_h,   "последнее движение"   , "last_motion");
+      b.Switch("rel_1"_h,   "реле - 1"              , &r1        );
+      b.Switch("rel_2"_h,   "реле - 2"              , &r2        );
+      b.endGroup();
     }
   }
 }
@@ -449,11 +534,17 @@ void loop() {
     pressure_pa = bme.readPressure() / 100.0F;
     pressure_hg = bme.readPressure() * 0.00750063755419211;
     altitude =  bme.readAltitude(SEALEVELPRESSURE_HPA);
+    char status = '-';
+    uint16_t baseline = CCS811_Sensor.getBaseline();
+    //Serial.printf("CCS811 Baseline: 0x%04X\n", baseline);
+    CCS811_Sensor.setEnvironmentalData(humidity, temperature);
     if (CCS811_Sensor.dataAvailable()) {
+      status = '!';
       CCS811_Sensor.readAlgorithmResults();
       CO2 = CCS811_Sensor.getCO2();
       tVOC = CCS811_Sensor.getTVOC();
     }
+    //Serial.printf("CO2: %d ppm, tVOC: %d ppb %c\n", CO2, tVOC, status);
     sendMQTT();
   }
   updateDisplay();
@@ -571,7 +662,7 @@ void initial_device()
     while (1);
   }
   display.display();
-  delay(2000);
+  delay(2000); 
   display.clearDisplay();
   Serial.println ("-----------------------------------------------");
  
@@ -633,10 +724,10 @@ void setup() {
   // ======== DATABASE ========
   LittleFS.begin();
   db.begin();
-  //db.clear();
+  db.clear();
   db.init(kk::ssid             , "HarrySmithHome"   );
   db.init(kk::pass             , "f78c0477"         );
-  db.init(kk::ip               , "192.168.1.165"    );
+  db.init(kk::ip               , "192.168.1.55"    );
   db.init(kk::route            , "192.168.1.1"      );
   db.init(kk::mask             , "255.255.255.0"    );
   db.init(kk::dns              , "192.168.1.1"      );
@@ -644,8 +735,18 @@ void setup() {
   db.init(kk::mqtt_port        , "1883"             );
   db.init(kk::mqtt_username    , "true"             );
   db.init(kk::mqtt_password    , "true"             );
-  db.init(kk::sensor_name      , "/Sensor/main_full/" );
-  //db.dump(Serial);
+  db.init(kk::sensor_name      , "/Sensor/main_garage/" );
+  db.init(kk::ntp_address      , "pool.ntp.org"     );
+  db.init(kk::termostat1       , (bool)0            );  // реле 1 
+  db.init(kk::termostat2       , (bool)0            );  // реле 2
+  db.init(kk::termostat_min    , 18                 );  // минимальная температура    
+  db.init(kk::termostat_max    , 30                 );  // максимальная температура
+  db.init(kk::light1           , (bool)0            );  // реле 1 освещение
+  db.init(kk::light2           , (bool)0            );  // реле 2 освещение
+  db.init(kk::light_on         , 10                 );  // время включения освещения по движению
+  db.init(kk::light_time       , 30                 );  // время включения освещения по движению
+  db.init(kk::light_on_motion  , (bool)0            );  // освещение по движению
+  db.dump(Serial);
   db.update();
   db.dump(Serial);
   // читаем логин пароль из db
