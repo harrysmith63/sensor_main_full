@@ -212,17 +212,24 @@ void termostat() {
     Serial.println("Движение не обнаружено.");
   }
 }
-void reconnect() {
+
+void reconnect()
+{
   int attempts = 0;
-  while (!client.connected()) {
+  while (!client.connected())
+  {
     Serial.print("Attempting MQTT connection...");
-    if (client.connect("ESP8266Client")) {
+    if (client.connect("ESP8266Client"))
+    {
       Serial.println("connected");
-    } else {
+    }
+    else
+    {
       Serial.println(" try again in 5 seconds");
       delay(5000);
       attempts++;
-      if (attempts > 5) { // Ограничение на количество попыток
+      if (attempts > 5)
+      { // Ограничение на количество попыток
         Serial.println("MQTT connection failed. Skipping...");
         break;
       }
