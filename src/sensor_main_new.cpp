@@ -1,23 +1,11 @@
 #include <Arduino.h>
 #include <ESP8266WiFi.h>
 #include <Wire.h>
-
-//#include <WiFiConnector.h>
-#include <MQTT.h>
-MQTTClient client;
-
-WiFiClient net;
-
-#include <GyverDBFile.h>
 #include <LittleFS.h>
-// база данных для хранения настроек
-// будет автоматически записываться в файл при изменениях
-GyverDBFile db(&LittleFS, "db.bin");
-#include <SettingsGyver.h>
-// указывается заголовок меню, подключается база данных
-SettingsGyver sett("Датчик", &db);
-#include <EncButton.h>
-
+#include <WiFiConnector.h>
+#include <GyverDBFile.h>
+#include <SettingsESP.h>
+#include <MQTT.h>
 #include "SparkFunCCS811.h"
 #include <BH1750FVI.h>
 #include <Adafruit_Sensor.h>
@@ -26,432 +14,381 @@ SettingsGyver sett("Датчик", &db);
 #include <Adafruit_SSD1306.h>
 #include <NTPClient.h>
 #include <WiFiUdp.h>
-//#include <PubSubClient.h>  // Подключаем библиотеку PubSubClient для работы с MQTT
 
-#define PIN_D3 D3  // GPIO0 (D3 на Wemos D1 Mini)
-#define PIN_D4 D4  // GPIO2 (B4 на Wemos D1 Mini)
-
-unsigned long period_time_t_sensor = (long)6 * 1000;
-unsigned long timer_t_sensor;
-
-// Адрес и размер дисплея
+#define PIN_R1 D3
+#define PIN_R2 D4
+#define PIR_PIN D5
 #define SCREEN_WIDTH 128
 #define SCREEN_HEIGHT 64
-#define OLED_RESET    -1
-Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
-
-// Конфигурация датчиков
+#define OLED_RESET -1
 #define CCS811_ADDR 0x5A
-CCS811 CCS811_Sensor(CCS811_ADDR);
+#define SEALEVELPRESSURE_HPA 1039.81f
+#define SCHED_SLOTS 3
+#define DAILY_TIMES 3
+#define SENSOR_PERIOD_MS 6000UL
+#define DISPLAY_PERIOD_MS 1000UL
+#define MQTT_RETRY_MS 5000UL
+#define NTP_PERIOD_MS 60000UL
+#define TIME_UNUSED 86400UL
+#define TZ_OFFSET_SEC (3 * 3600)
+#define WIFI_RETRY_MS (2UL * 60UL * 1000UL)
 
-//BH1750FVI LightSensor(BH1750FVI::k_DevModeContLowRes);
-/*
-    BH1750FVI(address, resolution, sensitivity, accuracy)
-
-    NOTE:
-    - address:
-      - BH1750_DEFAULT_I2CADDR, address pin LOW (by default)
-      - BH1750_SECOND_I2CADDR, address pin HIGH
-
-    - resolution:
-      - BH1750_CONTINUOUS_HIGH_RES_MODE,   continuous measurement  with 1.00 lux resolution
-      - BH1750_CONTINUOUS_HIGH_RES_MODE_2, continuous measurement  with 0.50 lux resolution
-      - BH1750_CONTINUOUS_LOW_RES_MODE,    continuous measurement  with 0.50 lux resolution
-
-      - BH1750_ONE_TIME_HIGH_RES_MODE,     one measurement & sleep with 1.00 lux resolution (by default)
-      - BH1750_ONE_TIME_HIGH_RES_MODE_2,   one measurement & sleep with 0.50 lux resolution
-      - BH1750_ONE_TIME_LOW_RES_MODE,      one measurement & sleep with 4.00 lux resolution
-
-    - optical filter compensation by changing sensitivity 0.45..3.68 (by default 1.00, no optical filter in front of the sensor)
-
-    - calibration by changing the accuracy 0.96..1.44:
-      - typical accuracy values:
-        - 1.00, fluorescent light
-        - 1.06, white LED & artifical sun
-        - 1.15, halogen light
-        - 1.18, krypton light light
-        - 1.20, incandescent light (by default)
-*/
-/**************************************************************************/
-
-BH1750FVI myBH1750(BH1750_DEFAULT_I2CADDR, BH1750_ONE_TIME_HIGH_RES_MODE, BH1750_SENSITIVITY_DEFAULT, BH1750_ACCURACY_DEFAULT);
-Adafruit_BME280 bme;
-
-//#define SEALEVELPRESSURE_HPA (1013.25)  // Задаем высоту
-#define SEALEVELPRESSURE_HPA (1039.81)  // Задаем высоту
-
-// Конфигурация Wi-Fi
-//const char* ssid = "HarrySmithHome";
-//const char* password = "f78c0477";
-bool mqtt_used  = true;
-enum kk : size_t {
-  ssid,
-  pass,
-  ip,
-  route,
-  mask,
-  dns, 
-  mqtt_address,
-  mqtt_port,
-  mqtt_username,
-  mqtt_password,
-  ntp_address,
-  sensor_name,
-  termostat1,
-  termostat2,
-  termostat_min,
-  termostat_max,
-  light1,
-  light2,
-  light_on,
-  light_time,
-  light_on_motion,
+class SensorSettings : public SettingsESP {
+ public:
+  using SettingsESP::SettingsESP;
+  IPAddress getIP() override {
+    if (WiFi.status() == WL_CONNECTED) return WiFi.localIP();
+    return WiFi.softAPIP();
+  }
 };
 
-// Настройки NTP
+GyverDBFile db(&LittleFS, "/sensor.db");
+SensorSettings sett("Датчик", &db);
+
+// Runs when custom.js is parsed: logo only while the header title is "Датчик".
+static const char KUZIA_JS[] PROGMEM = R"JS(
+class KuziaLogo extends WidgetBase{
+static boot=(function(){
+const place=()=>{
+if(document.getElementById("kuzia-logo"))return;
+const title=document.querySelector(".header .nav span");
+if(!title){setTimeout(place,50);return;}
+const i=document.createElement("img");
+i.id="kuzia-logo";
+i.alt="";
+const src=()=> (window.o&&o.makeUrl)?o.makeUrl("fetch",{path:"/kuzia.png"}):"/fetch?path=/kuzia.png";
+i.src=src();
+title.parentNode.insertBefore(i,title);
+const sync=()=>{
+if(!i.src||i.src.indexOf("kuzia")<0)i.src=src();
+i.style.display=title.innerText==="Датчик"?"inline":"none";
+};
+sync();
+new MutationObserver(sync).observe(title,{childList:true,characterData:true,subtree:true});
+};
+place();
+})();
+static css="#kuzia-logo{height:32px;width:auto;margin-right:8px;object-fit:contain;flex-shrink:0}";
+}
+)JS";
+MQTTClient mqtt(128, 128);
+WiFiClient mqttNet;
+String mqttHost;
+String ntpHost;
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+CCS811 ccs811(CCS811_ADDR);
+BH1750FVI bh1750(BH1750_DEFAULT_I2CADDR, BH1750_CONTINUOUS_HIGH_RES_MODE,
+                 BH1750_SENSITIVITY_DEFAULT, BH1750_ACCURACY_DEFAULT);
+Adafruit_BME280 bme;
 WiFiUDP ntpUDP;
-NTPClient timeClient(ntpUDP, "pool.ntp.org", 3 * 3600, 60000);
+NTPClient timeClient(ntpUDP, "pool.ntp.org", TZ_OFFSET_SEC, NTP_PERIOD_MS);
 
-WiFiServer server(80);
-String header;
-// Пин для датчика движения
-#define PIR_PIN D5
+DB_KEYS(kk,
+        ssid, pass, ip, route, mask, dns,
+        mqtt_address, mqtt_port, mqtt_username, mqtt_password, sensor_name, ntp_address, mqtt_quiet_min,
+        mqtt_d_t, mqtt_d_h, mqtt_d_l, mqtt_d_p, mqtt_d_co2, mqtt_d_tvoc, mqtt_d_alt,
+        termostat1, termostat2, termostat_min, termostat_max,
+        light1, light2, light_on, light_time, light_on_motion,
+        manual1, manual2, manval1, manval2,
+        s0_en, s0_rel, s0_mode, s0_days, s0_dur, s0_t0, s0_t1, s0_t2,
+        s1_en, s1_rel, s1_mode, s1_days, s1_dur, s1_t0, s1_t1, s1_t2,
+        s2_en, s2_rel, s2_mode, s2_days, s2_dur, s2_t0, s2_t1, s2_t2);
 
-// MQTT настройки
-const char* mqtt_server = "192.168.1.92";
-WiFiClient espClient;
-//PubSubClient client(espClient);
+static const size_t S_EN[] = {kk::s0_en, kk::s1_en, kk::s2_en};
+static const size_t S_REL[] = {kk::s0_rel, kk::s1_rel, kk::s2_rel};
+static const size_t S_MODE[] = {kk::s0_mode, kk::s1_mode, kk::s2_mode};
+static const size_t S_DAYS[] = {kk::s0_days, kk::s1_days, kk::s2_days};
+static const size_t S_DUR[] = {kk::s0_dur, kk::s1_dur, kk::s2_dur};
+static const size_t S_T[SCHED_SLOTS][DAILY_TIMES] = {
+    {kk::s0_t0, kk::s0_t1, kk::s0_t2},
+    {kk::s1_t0, kk::s1_t1, kk::s1_t2},
+    {kk::s2_t0, kk::s2_t1, kk::s2_t2}};
+static const size_t DAY_HASH[SCHED_SLOTS][7] = {
+    {"s0d0"_h, "s0d1"_h, "s0d2"_h, "s0d3"_h, "s0d4"_h, "s0d5"_h, "s0d6"_h},
+    {"s1d0"_h, "s1d1"_h, "s1d2"_h, "s1d3"_h, "s1d4"_h, "s1d5"_h, "s1d6"_h},
+    {"s2d0"_h, "s2d1"_h, "s2d2"_h, "s2d3"_h, "s2d4"_h, "s2d5"_h, "s2d6"_h}};
 
-bool isValidIPAddress(const String &ip) {
-  int parts[4];
-  if (sscanf(ip.c_str(), "%d.%d.%d.%d", &parts[0], &parts[1], &parts[2], &parts[3]) == 4) {
-    for (int i = 0; i < 4; i++) {
-      if (parts[i] < 0 || parts[i] > 255) {
-        return false;
-      }
-    }
+const uint8_t thermometerBitmap[] PROGMEM = {
+    0b00000100, 0b0000, 0b00001110, 0b0000, 0b00001110, 0b0000, 0b00001110, 0b0000,
+    0b00001110, 0b0000, 0b00001110, 0b0000, 0b00011111, 0b0000, 0b00011111, 0b0000,
+    0b00001110, 0b0000, 0b00000100, 0b0000};
+const uint8_t dropBitmap[] PROGMEM = {
+    0b00000100, 0b0000, 0b00001110, 0b0000, 0b00011111, 0b0000, 0b00111111, 0b1000,
+    0b01111111, 0b1100, 0b01111111, 0b1100, 0b01111111, 0b1100, 0b00111111, 0b1000,
+    0b00011111, 0b0000, 0b00001110, 0b0000};
+
+uint16_t CO2 = 0;
+uint16_t tVOC = 0;
+uint16_t lux = 0;
+float temperature = 0;
+float humidity = 0;
+float pressure_pa = 0;
+float pressure_hg = 0;
+float altitude = 0;
+volatile bool motionDetected = false;
+char timeStrLastMotion[20] = "--";
+bool r1 = false;
+bool r2 = false;
+bool displayOk = false;
+bool bmeOk = false;
+bool ccsOk = false;
+bool lightOk = false;
+bool heatOn = false;
+bool coolOn = false;
+uint32_t lightUntil = 0;
+uint32_t timerSensor = 0;
+uint32_t timerDisplay = 0;
+uint32_t lastMqttAttempt = 0;
+uint32_t lastNtp = 0;
+char mqttClientId[24];
+bool hwReady = false;
+bool wifiStaOk = false;
+uint32_t lastWifiRetry = 0;
+
+struct MqttMetric {
+  float lastVal = 0;
+  uint32_t lastMs = 0;
+  bool sent = false;
+};
+
+MqttMetric mqttT, mqttH, mqttL, mqttPpa, mqttPhg, mqttCo2, mqttTvoc, mqttAlt;
+
+String value(size_t key) {
+  return db[key].toString();
+}
+
+bool validIp(const String& text) {
+  IPAddress ip;
+  return ip.fromString(text);
+}
+
+int weekdayMon0(int tmWday) {
+  return (tmWday == 0) ? 6 : (tmWday - 1);
+}
+
+bool coversWindow(uint8_t days, int wdayMon, int nowSec, uint32_t start, uint16_t durMin) {
+  if (start >= TIME_UNUSED || durMin == 0) return false;
+  uint32_t durSec = (uint32_t)durMin * 60UL;
+  uint32_t end = start + durSec;
+  if ((days & (1 << wdayMon)) && nowSec >= (int)start) {
+    if (end <= TIME_UNUSED) return nowSec < (int)end;
+    return true;
+  }
+  int yday = (wdayMon + 6) % 7;
+  if ((days & (1 << yday)) && end > TIME_UNUSED && nowSec < (int)(end - TIME_UNUSED)) {
     return true;
   }
   return false;
 }
 
-// Битмап для значка градусника 10x10 пикселей
-const uint8_t thermometerBitmap[] PROGMEM = {
-  0b00000100, 0b0000,
-  0b00001110, 0b0000,
-  0b00001110, 0b0000,
-  0b00001110, 0b0000,
-  0b00001110, 0b0000,
-  0b00001110, 0b0000,
-  0b00011111, 0b0000,
-  0b00011111, 0b0000,
-  0b00001110, 0b0000,
-  0b00000100, 0b0000
-};
-
-// Битмап для значка капли воды 10x10 пикселей
-const uint8_t dropBitmap[] PROGMEM = {
-  0b00000100, 0b0000,
-  0b00001110, 0b0000,
-  0b00011111, 0b0000,
-  0b00111111, 0b1000,
-  0b01111111, 0b1100,
-  0b01111111, 0b1100,
-  0b01111111, 0b1100,
-  0b00111111, 0b1000,
-  0b00011111, 0b0000,
-  0b00001110, 0b0000
-};
-
-// Переменные для хранения данных
-uint16_t CO2 = 0;
-uint16_t tVOC = 0;
-uint16_t lux;
-float temperature;
-float humidity;
-float pressure_pa;
-float pressure_hg;
-float altitude;
-volatile bool motionDetected = false;
-char timeStrLastMotion[20];
-bool r1 = false;
-bool r2 = false;
-
-void termostat() {
-  if (termostat1)
-  {
-    if (temperature < termostat_min)
-    {
-      Serial.println("Термостат 1 включен");
-      r1 = true;
-    }
-    else if (temperature > termostat_max)
-    {
-      Serial.println("Термостат 2 включен");
-      r2 = true;
-    }
-    else
-    {
-      Serial.println("Термостаты выключены");
-      r1 = false;
-      r2 = false;
-    }
+bool slotWantsRelay(int slot, uint8_t relay, int wdayMon, int nowSec) {
+  if (!(bool)db[S_EN[slot]]) return false;
+  if ((uint8_t)db[S_REL[slot]] != relay) return false;
+  uint8_t mode = (uint8_t)db[S_MODE[slot]];
+  uint16_t dur = (uint16_t)db[S_DUR[slot]];
+  uint8_t days = (mode == 0) ? (uint8_t)db[S_DAYS[slot]] : 0x7F;
+  int n = (mode == 0) ? 1 : DAILY_TIMES;
+  for (int i = 0; i < n; i++) {
+    if (coversWindow(days, wdayMon, nowSec, (uint32_t)db[S_T[slot][i]], dur)) return true;
   }
-  // Получаем текущее время
+  return false;
+}
+
+void applyStaticIp() {
+  String ip = value(kk::ip);
+  String gw = value(kk::route);
+  String mask = value(kk::mask);
+  String dns = value(kk::dns);
+  if (ip.isEmpty()) return;
+  if (!(validIp(ip) && validIp(gw) && validIp(mask) && validIp(dns))) {
+    Serial.println("Static IP skipped: invalid address");
+    return;
+  }
+  IPAddress myIp, myGw, myMask, myDns;
+  myIp.fromString(ip);
+  myGw.fromString(gw);
+  myMask.fromString(mask);
+  myDns.fromString(dns);
+  WiFi.config(myIp, myGw, myMask, myDns);
+}
+
+bool mqttConnect() {
+  if (WiFi.status() != WL_CONNECTED) return false;
+  mqttHost = value(kk::mqtt_address);
+  if (mqttHost.isEmpty()) return false;
+  mqtt.begin(mqttHost.c_str(), value(kk::mqtt_port).toInt(), mqttNet);
+  mqtt.setKeepAlive(30);
+  if (!mqtt.connect(mqttClientId, value(kk::mqtt_username).c_str(),
+                    value(kk::mqtt_password).c_str())) {
+    Serial.println("MQTT connection failed");
+    return false;
+  }
+  Serial.println("MQTT connected");
+  return true;
+}
+
+void mqttPublish(const char* suffix, const char* payload) {
+  if (!mqtt.connected() && !mqttConnect()) return;
+  char topic[80];
+  snprintf(topic, sizeof(topic), "%s%s", value(kk::sensor_name).c_str(), suffix);
+  mqtt.publish(topic, payload);
+}
+
+uint32_t mqttQuietMs() {
+  int mins = (int)db[kk::mqtt_quiet_min];
+  if (mins < 1) mins = 1;
+  return (uint32_t)mins * 60000UL;
+}
+
+bool mqttDue(MqttMetric& m, float now, float thresh, bool force) {
+  if (force || !m.sent) return true;
+  if (fabsf(now - m.lastVal) >= thresh) return true;
+  return (int32_t)(millis() - m.lastMs) >= (int32_t)mqttQuietMs();
+}
+
+void mqttSendMetric(MqttMetric& m, const char* suffix, float now, float thresh, bool force, const char* fmt) {
+  if (!mqttDue(m, now, thresh, force)) return;
+  char msg[24];
+  snprintf(msg, sizeof(msg), fmt, now);
+  mqttPublish(suffix, msg);
+  m.lastVal = now;
+  m.lastMs = millis();
+  m.sent = true;
+}
+
+float mqttThresh(size_t key, float fallback) {
+  float v = (float)db[key];
+  return (v > 0.0f) ? v : fallback;
+}
+
+void sendMQTT(bool force = false) {
+  if (WiFi.status() != WL_CONNECTED) return;
+  float dPmm = mqttThresh(kk::mqtt_d_p, 1.0f);
+  mqttSendMetric(mqttT, "t", temperature, mqttThresh(kk::mqtt_d_t, 0.8f), force, "%.2f");
+  mqttSendMetric(mqttH, "h", humidity, mqttThresh(kk::mqtt_d_h, 3.0f), force, "%.2f");
+  mqttSendMetric(mqttL, "l", (float)lux, mqttThresh(kk::mqtt_d_l, 10.0f), force, "%.0f");
+  mqttSendMetric(mqttPhg, "p_hg", pressure_hg, dPmm, force, "%.2f");
+  mqttSendMetric(mqttPpa, "p_pa", pressure_pa, dPmm * 1.333f, force, "%.2f");
+  mqttSendMetric(mqttCo2, "co2", (float)CO2, mqttThresh(kk::mqtt_d_co2, 10.0f), force, "%.0f");
+  mqttSendMetric(mqttTvoc, "tvoc", (float)tVOC, mqttThresh(kk::mqtt_d_tvoc, 20.0f), force, "%.0f");
+  mqttSendMetric(mqttAlt, "a", altitude, mqttThresh(kk::mqtt_d_alt, 2.0f), force, "%.2f");
+}
+
+void mqttTick() {
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (!mqtt.connected() && millis() - lastMqttAttempt > MQTT_RETRY_MS) {
+    lastMqttAttempt = millis();
+    mqttConnect();
+  }
+  if (mqtt.connected()) mqtt.loop();
+}
+
+void ntpTick() {
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (millis() - lastNtp < NTP_PERIOD_MS && lastNtp != 0) return;
+  lastNtp = millis();
   timeClient.update();
-  String currentTime = timeClient.getFormattedTime();
-  Serial.println("Текущее время: " + currentTime);
-
-  // Проверяем, было ли движение
-  if (motionDetected) {
-    Serial.println("Движение обнаружено!");
-    motionDetected = false; // Сбрасываем флаг после обработки
-    strcpy(timeStrLastMotion, currentTime.c_str());
-    Serial.println("Время последнего движения: " + String(timeStrLastMotion));
-  } else {
-    Serial.println("Движение не обнаружено.");
-  }
 }
 
-void reconnect()
-{
-  int attempts = 0;
-  while (!client.connected())
-  {
-    Serial.print("Attempting MQTT connection...");
-    if (client.connect("ESP8266Client"))
-    {
-      Serial.println("connected");
-    }
-    else
-    {
-      Serial.println(" try again in 5 seconds");
-      delay(5000);
-      attempts++;
-      if (attempts > 5)
-      { // Ограничение на количество попыток
-        Serial.println("MQTT connection failed. Skipping...");
-        break;
-      }
-    }
-  }
-}
-
-void connect() {
-  //Serial.print("checking wifi...");
-  while (WiFi.status() != WL_CONNECTED) {
-    //Serial.print(".");
-    delay(500);
-  }
-
-  //Serial.print("\nconnecting...");
-  String mqtt_username = String(db[kk::mqtt_username]);
-  String mqtt_password = String(db[kk::mqtt_password]);
-  while (!client.connect("ClientID", mqtt_username.c_str(), mqtt_password.c_str())) {
-    Serial.print(".");
-    delay(500);
-  }
-
-  //Serial.println("\nconnected!");
+bool clockReady() {
+  return WiFi.status() == WL_CONNECTED && timeClient.getEpochTime() > 1600000000;
 }
 
 void IRAM_ATTR detectMotion() {
-  Serial.println("Движение обнаружено!"); // Сообщение о срабатывании прерывания
   motionDetected = true;
  }
 
-void sendMQTT() {
-connect();
-/*
-  String a="";
-  char value[20]; 
-  a=String(db[kk::sensor_name])+"t";
-  sprintf(value, "%.2f", temperature);
-  if (mqtt_used) client.publish(a.c_str(), value);
-*/
-  /*
-  snprintf(msg, 50, "Motion: %s", motionDetected ? "Detected" : "None");
-  String sensorName = db[kk::sensor_name];
-  String suffix = "motion";
-  String address = sensorName + suffix;
-
-  client.publish(address, msg);
-  */
-
-  char msg[50];
-  String sensorName = db[kk::sensor_name];
-  String suffix = "t";
-  String addr=sensorName+suffix;
-  snprintf(msg, sizeof(msg), "%.2f", temperature);
-  client.publish(addr, msg);
-
-  suffix = "h";
-  addr=sensorName+suffix;
-  snprintf(msg, 50, "%.2f", humidity);
-  client.publish(addr, msg);
-
-  suffix = "l";
-  addr=sensorName+suffix;
-  snprintf(msg, 50, "%d", lux);
-  client.publish(addr, msg);
-
-  suffix = "p_pa";
-  addr=sensorName+suffix;
-  snprintf(msg, 50, "%.2f", pressure_pa);
-  client.publish(addr, msg);
-
-  suffix = "p_hg";
-  addr=sensorName+suffix;
-  snprintf(msg, 50, "%.2f", pressure_hg);
-  client.publish(addr, msg);
-
-  suffix = "co2";
-  addr=sensorName+suffix;
-  snprintf(msg, 50, "%d", CO2);
-  client.publish(addr, msg);
-  
-  suffix = "tvoc";
-  addr=sensorName+suffix;
-  snprintf(msg, 50, "%d", tVOC);
-  client.publish(addr, msg);
+void handleMotion() {
+  if (!motionDetected) return;
+  motionDetected = false;
+  if ((bool)db[kk::light_on_motion] && lux < (uint16_t)db[kk::light_on]) {
+    lightUntil = millis() + (uint32_t)db[kk::light_time] * 1000UL;
+  }
+  if (clockReady()) {
+    time_t raw = timeClient.getEpochTime();
+    struct tm* ti = localtime(&raw);
+    strftime(timeStrLastMotion, sizeof(timeStrLastMotion), "%d.%m.%y %H-%M-%S", ti);
+  }
+  mqttPublish("motion", "1");
+  Serial.print("motion ");
+  Serial.println(timeStrLastMotion);
 }
 
-void build_set(sets::Builder& b) {
-  if (b.build.isAction()) {
-    Serial.print("Set: 0x");
-    Serial.print(b.build.id, HEX);
-    Serial.print(" = ");
-    Serial.println(b.build.value);
+void runThermostat() {
+  float tmin = (float)db[kk::termostat_min];
+  float tmax = (float)db[kk::termostat_max];
+  if ((bool)db[kk::termostat1]) {
+    if (temperature < tmin) heatOn = true;
+    else if (temperature >= tmin) heatOn = false;
+  } else {
+    heatOn = false;
   }
-  if(WiFi.status() == WL_CONNECTED){
-  if (b.beginRow()) {
-    b.Image("", "/kuzia.png");
-    if (b.beginMenu("настройки")) {
-        // тут тоже могут быть группы
-        if (b.beginMenu("WiFi")) {
-            b.Input(kk::ssid            , "ssid"            );
-            b.Input(kk::pass            , "pass"            );
-            b.endMenu();
-        }
-        if (b.beginMenu("сетевые")) {
-            b.Input(kk::ip               , "ip"             );
-            b.Input(kk::route            , "route"          );
-            b.Input(kk::mask             , "mask"           );
-            b.Input(kk::dns              , "dns"            );
-            b.endMenu();
-        }
-        if (b.beginMenu("MQTT")) {
-          b.Input(kk::mqtt_address     , "mqtt_address"   );
-          b.Input(kk::mqtt_port        , "mqtt_port"      );
-          b.Input(kk::mqtt_username    , "mqtt_username"  );
-          b.Input(kk::mqtt_password    , "mqtt_password"  );
-          b.Input(kk::sensor_name      , "sensor_name"    );
-          if (b.Button("послать текущую инф.=>", sets::Colors::Aqua)) {
-            Serial.println("Mqtt.sending...");
-            sendMQTT();
-          }
-          b.endMenu();
-        }
-        if (b.beginButtons()) {
-          if (b.Button("clear & restart", sets::Colors::Red)) {
-              db.clear();
-              db.update();
-              ESP.restart();  // Перезагрузка устройства
-          }
-          if (b.Button("restart", sets::Colors::Green)) {
-              Serial.println("bnt_open");
-              ESP.restart();  // Перезагрузка устройства
-          }
-          b.endButtons();  // завершить кнопки
-        }
-        if (b.beginMenu("настройка автоматики")) {
-          if (b.beginMenu("термостат")) {
-            b.Label("lbl_l1"_h, "минимальная включения нагрева", "(реле1)", sets::Colors::Green);
-            b.Label("lbl_l2"_h, "максимальная включения охлаждения", "(реле2)", sets::Colors::Green);
-            b.Slider2(kk::termostat_min, kk::termostat_max, "температура", 10, 30, 1, "C");
-            if (b.beginRow()) {
-              b.Switch(kk::termostat1, "реле1(нагрев)");
-              b.Switch(kk::termostat2, "реле2(охлаждение)") ;
-              b.endRow();
-            }
-            b.endMenu();
-          }
-          if (b.beginMenu ("освещение по движению")) {
-            b.Slider(kk::light_on, "включение при освещенности", 0, 200, 1, "Lx");
-            b.Slider(kk::light_time, "длительност освещения", 5, 120, 1, "сек");
-            b.Switch(kk::light_on_motion, "освещение по движению", &r1);
-            if (b.beginRow()) {
-              b.Switch(kk::light1, "реле1");
-              b.Switch(kk::light2, "реле2");
-              b.endRow();
-            }
-            b.endMenu();  // не забываем завершить меню
-          }
-          if (b.beginMenu("включение по времени")) {
-            // тут тоже могут быть группы
-            if (b.beginGroup("Group 3")) {
-              b.Switch("sw1"_h, "switch 1");
-              b.Switch("sw2"_h, "switch 2");
-              b.Switch("sw3"_h, "switch 3");
-              b.endGroup();
-            }
-            // и просто виджеты
-            b.Label("lbl3"_h, "Another label", "Val", sets::Colors::Green);
-            b.Label("lbl4"_h, "Привет", "Val", sets::Colors::Blue);
-            b.endMenu();  // не забываем завершить меню
-          }
-          b.endMenu();  // не забываем завершить меню
-        }
-        b.endMenu();
-    }
-    b.endRow();
-  }
-    if(b.beginGroup("Данные")){
-      b.Label("lbl_t"_h,    "температура"          , "temp"       );
-      b.Label("lbl_h"_h,    "влажность"            , "humidity"   );
-      b.Label("lbl_l"_h,    "освещенность"         , "light"      );
-      b.Label("lbl_CO2"_h,  "качество воздуха_CO2" , "sens_air"   );
-      b.Label("lbl_tVOC"_h, "качество воздуха_tVOC", "sens_air"   );
-      b.Label("lbl_p_p"_h,  "давление Па"          , "pressure_p" );
-      b.Label("lbl_p_m"_h,  "давление мм рт.ст."   , "pressure_m" );
-      b.Label("lbl_a"_h,    "высота над ур моря"   , "altitude"   );
-      b.Label("lbl_lm"_h,   "последнее движение"   , "last_motion");
-      b.Switch("rel_1"_h,   "реле - 1"              , &r1        );
-      b.Switch("rel_2"_h,   "реле - 2"              , &r2        );
-      b.endGroup();
-    }
+  if ((bool)db[kk::termostat2]) {
+    if (temperature > tmax) coolOn = true;
+    else if (temperature <= tmax) coolOn = false;
+  } else {
+    coolOn = false;
   }
 }
 
-void update_set(sets::Updater& upd) {
-  //upd.update("lbl_t"_h, "375");
-  String luxStr = String(lux) + " Lx";
-  String temperatureStr = String(temperature) + " Cº";
-  String humidityStr = String(humidity) + " %";
-  String CO2Str = String(CO2) + " CO2";
-  String tVOCStr = String(tVOC) + " tVOC";
-  String pressure_hgStr = String(pressure_hg) + " мм рт. ст.";
-  String pressure_paStr = String(pressure_pa) + "  hPa";
-  String altitudeStr = String(altitude) + "  m";
-  
-  upd.update("lbl_l"_h, luxStr);
-  upd.update("lbl_t"_h, temperatureStr);
-  upd.update("lbl_h"_h, humidityStr);
-  upd.update("lbl_CO2"_h, CO2Str);
-  upd.update("lbl_tVOC"_h, tVOCStr);
-  upd.update("lbl_p_m"_h, pressure_hgStr);
-  upd.update("lbl_p_p"_h, pressure_paStr);
-  upd.update("lbl_a"_h, altitudeStr);
-  upd.update("lbl_lm"_h, timeStrLastMotion);
-  //upd.update("rele_1");
-    //upd.update("temp", 375);
-    //upd.update(kk::lbl_motor_state, db[kk::lbl_motor_state]);
-//    // можно отправить значение по имени (хэшу) виджета
-//    upd.update(kk::lbl_sens_temp, random(100));
-//    upd.update(kk::lbl_motor_state, millis());
+void runLight() {
+  if (!(bool)db[kk::light_on_motion]) {
+    lightUntil = 0;
+    return;
+  }
+  if (lightUntil != 0 && (int32_t)(millis() - lightUntil) >= 0) lightUntil = 0;
+}
 
-    // примечание: при ручных изменениях в базе данных отправлять новые значения не нужно!
-    // библиотека сделает это сама =)
+void runAutomation() {
+  runThermostat();
+  runLight();
+
+  bool auto1 = heatOn;
+  bool auto2 = coolOn;
+  if (lightUntil != 0) {
+    if ((bool)db[kk::light1]) auto1 = true;
+    if ((bool)db[kk::light2]) auto2 = true;
+  }
+
+  if (clockReady()) {
+    time_t raw = timeClient.getEpochTime();
+    struct tm* ti = localtime(&raw);
+    int wday = weekdayMon0(ti->tm_wday);
+    int nowSec = ti->tm_hour * 3600 + ti->tm_min * 60 + ti->tm_sec;
+    for (int i = 0; i < SCHED_SLOTS; i++) {
+      if (slotWantsRelay(i, 1, wday, nowSec)) auto1 = true;
+      if (slotWantsRelay(i, 2, wday, nowSec)) auto2 = true;
+    }
+  }
+
+  r1 = (bool)db[kk::manual1] ? (bool)db[kk::manval1] : auto1;
+  r2 = (bool)db[kk::manual2] ? (bool)db[kk::manval2] : auto2;
+  digitalWrite(PIN_R1, r1 ? LOW : HIGH);
+  digitalWrite(PIN_R2, r2 ? LOW : HIGH);
+}
+
+void readSensors() {
+  if (lightOk) {
+    float lightLevel = bh1750.readLightLevel();
+    if (lightLevel != BH1750_ERROR) lux = (uint16_t)lightLevel;
+  }
+  if (bmeOk) {
+    temperature = bme.readTemperature();
+    humidity = bme.readHumidity();
+    float pa = bme.readPressure();
+    pressure_pa = pa / 100.0f;
+    pressure_hg = pa * 0.00750063755419211f;
+    altitude = bme.readAltitude(SEALEVELPRESSURE_HPA);
+  }
+  if (ccsOk) {
+    ccs811.setEnvironmentalData(humidity, temperature);
+    if (ccs811.dataAvailable()) {
+      ccs811.readAlgorithmResults();
+      CO2 = ccs811.getCO2();
+      tVOC = ccs811.getTVOC();
+    }
+  }
+  sendMQTT();
 }
 
 void drawWiFiSignal(int x, int y, int strength) {
@@ -463,31 +400,25 @@ void drawWiFiSignal(int x, int y, int strength) {
 }
 
 void updateDisplay() {
+  if (!displayOk) return;
   display.clearDisplay();
   display.setTextSize(1);
   display.setTextColor(SSD1306_WHITE);
 
-  timeClient.update();
-  time_t rawTime = timeClient.getEpochTime();
-  struct tm * timeInfo = localtime(&rawTime);
-
-  char timeStr[17];
-  strftime(timeStr, sizeof(timeStr), "%d.%m.%y %H-%M", timeInfo);
-  // Отображение времени и даты в верхнем левом углу
+  char timeStr[17] = "--.--.-- --:--";
+  if (clockReady()) {
+    time_t raw = timeClient.getEpochTime();
+    struct tm* ti = localtime(&raw);
+    strftime(timeStr, sizeof(timeStr), "%d.%m.%y %H-%M", ti);
+  }
   display.setCursor(0, 0);
   display.print(timeStr);
+  drawWiFiSignal(SCREEN_WIDTH - 16, 0, WiFi.RSSI());
 
-  // Отображение сигнала WiFi в верхнем правом углу
-  int wifiStrength = WiFi.RSSI();
-  drawWiFiSignal(SCREEN_WIDTH - 16, 0, wifiStrength);
-
-  // Вывод значка градусника и температуры
   display.drawBitmap(0, 16, thermometerBitmap, 10, 10, SSD1306_WHITE);
   display.setCursor(18, 16);
   display.print(temperature);
   display.print(" C");
-
-  // Вывод значка капли воды и влажности
   display.drawBitmap(64, 16, dropBitmap, 10, 10, SSD1306_WHITE);
   display.setCursor(82, 16);
   display.print(humidity);
@@ -496,350 +427,434 @@ void updateDisplay() {
   display.setCursor(0, 26);
   display.print("Lux: ");
   display.print(lux);
-  display.println(" lx");
+  display.print(" lx");
 
   display.setCursor(0, 36);
   display.print("Pressure: ");
   display.print(pressure_hg);
-  display.println(" mmHg");
+  display.print(" mmHg");
 
   display.setCursor(0, 46);
   display.print("CO2: ");
   display.print(CO2);
-  display.println();
-
   display.setCursor(64, 46);
   display.print("tVOC: ");
   display.print(tVOC);
-  display.println();
 
-  // Вывод состояния датчика движения
   display.setCursor(0, 56);
-  display.print("md: ");
-  //display.print(motionDetected ? "Detected" : "None");
-  display.println(timeStrLastMotion);
+  display.print(r1 ? "R1*" : "R1 ");
+  display.print(r2 ? " R2*" : " R2 ");
+  display.print(" ");
+  display.print(timeStrLastMotion);
   display.display();
 }
 
-void loop() {
-  sett.tick();
-  //WiFiConnector.tick();
-  //client.loop();
-  if ((long)millis() - timer_t_sensor > period_time_t_sensor) {
-    timer_t_sensor = millis();   // "сбросить" таймер
-    float lightLevel = myBH1750.readLightLevel();  //start measurment -> wait for result -> read result -> retrun result or 4294967295 if communication error is occurred
-    if (lightLevel != BH1750_ERROR)                //BH1750_ERROR=4294967295
-    {
-      lux = lightLevel;
-    }
-    else
-    {
-      Serial.println(F("error"));
-    }
-    temperature = bme.readTemperature();
-    humidity = bme.readHumidity();
-    pressure_pa = bme.readPressure() / 100.0F;
-    pressure_hg = bme.readPressure() * 0.00750063755419211;
-    altitude =  bme.readAltitude(SEALEVELPRESSURE_HPA);
-    char status = '-';
-    uint16_t baseline = CCS811_Sensor.getBaseline();
-    //Serial.printf("CCS811 Baseline: 0x%04X\n", baseline);
-    CCS811_Sensor.setEnvironmentalData(humidity, temperature);
-    if (CCS811_Sensor.dataAvailable()) {
-      status = '!';
-      CCS811_Sensor.readAlgorithmResults();
-      CO2 = CCS811_Sensor.getCO2();
-      tVOC = CCS811_Sensor.getTVOC();
-    }
-    //Serial.printf("CO2: %d ppm, tVOC: %d ppb %c\n", CO2, tVOC, status);
-    sendMQTT();
-  }
-  updateDisplay();
-  if (!r1) {digitalWrite(PIN_D3, HIGH);} else {digitalWrite(PIN_D3, LOW);} 
-  if (!r2) {digitalWrite(PIN_D4, HIGH);} else {digitalWrite(PIN_D4, LOW);} 
-  // Сброс флага движения
-  if (motionDetected) {
-    char msg[50];
-    snprintf(msg, 50, "%s", motionDetected ? "1" : "0");
-    motionDetected = false;
-    connect();
-    /*
-    if (!client.connected()) {
-      reconnect();
-    }
-    client.loop();
-    */
-    timeClient.update();
-    time_t rawTime = timeClient.getEpochTime();
-    struct tm * timeInfo = localtime(&rawTime);
-    strftime(timeStrLastMotion, sizeof(timeStrLastMotion), "%d.%m.%y %H-%M-%S", timeInfo);
-    
-    String sensorName = db[kk::sensor_name];
-    String suffix = "motion";
-    String address = sensorName + suffix;
-    client.publish(address, msg);
- 
-    Serial.print("motionDetected ");
-    Serial.println(address);
-    //Serial.print(" msg - ");
-    //Serial.println(msg);    
-    Serial.println(timeStrLastMotion);
-   }
-/*
-  WiFiClient client = server.available();
-  if (client) {
-    Serial.println("New Client.");
-    String currentLine = "";
-    while (client.connected()) {
-      if (client.available()) {
-        char c = client.read();
-        //Serial.write(c);
-        header += c;
-        if (c == '\n') {
-          if (currentLine.length() == 0) {
-            client.println("HTTP/1.1 200 OK");
-            client.println("Content-type:text/html");
-            client.println("Connection: close");
-            client.println("Refresh: 10");
-            client.println();
-            client.println("<!DOCTYPE html><html>");
-            client.println("<head><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">");
-            client.println("<meta charset='UTF-8'>");
-            client.println("<link rel=\"icon\" href=\"data:,\">");
-            client.println("<style>body { text-align: center; font-family: \"Trebuchet MS\", Arial;}");
-            client.println("table { border-collapse: collapse; width:40%; margin-left:auto; margin-right:auto; }");
-            client.println("th { padding: 12px; background-color: #0043af; color: white; }");
-            client.println("tr { border: 1px solid #ddd; padding: 12px; }");
-            client.println("tr:hover { background-color: #bcbcbc; }");
-            client.println("td { border: none; padding: 12px; }");
-            client.println(".sensor { color:white; font-weight: bold; background-color: #bcbcbc; padding: 1px; }");
-            client.println("</style></head><body><h1>Метеостанция</h1>");
-            client.println("<table><tr><th>Параметр</th><th>Показания</th></tr>");
-            client.println("<tr><td>Температура</td><td><span class=\"sensor\">");
-            client.println("33");
-            client.println(" *C</span></td></tr>");    
-            client.println("<tr><td>Влажность</td><td><span class=\"sensor\">");
-            client.println("33");
-            client.println(" %</span></td></tr>"); 
-            client.println("<tr><td>Освещенность</td><td><span class=\"sensor\">");
-            client.println("22");
-            client.println(" Lx</span></td></tr>"); 
-            client.println("<tr><td>Kачество воздуха</td><td><span class=\"sensor\">");
-            client.println(" CO2 ");
-            client.println("1111");
-            client.println("; tVOC ");
-            client.println("5555");
-            client.println("</span></td></tr>"); 
-            client.println("<tr><td>Давление</td><td><span class=\"sensor\">");
-            client.println("8888");
-            client.println(" мм рт. ст.</span></td></tr>");
-            client.println("<tr><td>Давление</td><td><span class=\"sensor\">");
-            client.println("8888");
-            client.println(" hPa</span></td></tr>");
-            client.println("<tr><td>Приблизительная высота над уровнем моря</td><td><span class=\"sensor\">");
-            client.println("1024");
-            client.println(" m</span></td></tr>"); 
-            client.println("<tr><td>Последнее движение в </td><td><span class=\"sensor\">");
-            client.println("ffffffff");
-            client.println("</span></td></tr>"); 
-            client.println("</body></html>");
-            client.println();
-            break;
-          } else { 
-            currentLine = "";
-          }
-        } else if (c != '\r') {  
-          currentLine += c;      
-        }
+void buildDays(sets::Builder& b, int slot) {
+  uint8_t days = (uint8_t)db[S_DAYS[slot]];
+  static const char* names[] = {"Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"};
+  if (b.beginRow()) {
+    for (int i = 0; i < 7; i++) {
+      bool v = days & (1 << i);
+      if (b.Switch(DAY_HASH[slot][i], names[i], &v)) {
+        if (v) days |= (1 << i);
+        else days &= ~(uint8_t)(1 << i);
+        db[S_DAYS[slot]] = days;
       }
     }
-    header = "";
-    client.stop();
-    Serial.println("Client disconnected.");
-    Serial.println("");
+    b.endRow();
   }
-*/
 }
 
-void initial_device()
-{
-  // Инициализация дисплея
-  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
-    Serial.println(F("SSD1306 allocation failed"));
-    while (1);
+void buildScheduleSlot(sets::Builder& b, int slot, const char* title) {
+  if (!b.beginMenu(title)) return;
+  b.Switch(S_EN[slot], "включено");
+  b.Select(S_REL[slot], "реле", "нет;реле 1;реле 2");
+  b.Select(S_MODE[slot], "режим", "дни недели;несколько раз в день");
+  b.Slider(S_DUR[slot], "длительность", 1, 720, 1, "мин");
+  uint8_t mode = (uint8_t)db[S_MODE[slot]];
+  if (mode == 0) {
+    buildDays(b, slot);
+    b.Time(S_T[slot][0], "время включения");
+  } else {
+    b.Time(S_T[slot][0], "время 1");
+    b.Time(S_T[slot][1], "время 2");
+    b.Time(S_T[slot][2], "время 3");
   }
-  display.display();
-  delay(2000); 
-  display.clearDisplay();
-  Serial.println ("-----------------------------------------------");
- 
-  // Инициализация пинов для реле
-  pinMode(PIN_D3, OUTPUT);
-  pinMode(PIN_D4, OUTPUT);
-  // Устанавливаем начальное состояние пинов
-  digitalWrite(PIN_D3, HIGH);  // Начальное состояние D3 - HIGH
-  digitalWrite(PIN_D4, HIGH);  // Начальное состояние D4 - HIGH
+  b.endMenu();
+}
 
-  // Инициализация пина для датчика движения
+void build_set(sets::Builder& b) {
+  if (b.beginGroup()) {
+    b.Label("lbl_t"_h, "температура");
+    b.Label("lbl_h"_h, "влажность");
+    b.Label("lbl_l"_h, "освещенность");
+    b.Label("lbl_CO2"_h, "CO2");
+    b.Label("lbl_tVOC"_h, "tVOC");
+    b.Label("lbl_p_p"_h, "давление Па");
+    b.Label("lbl_p_m"_h, "давление мм рт.ст.");
+    b.Label("lbl_a"_h, "высота");
+    b.Label("lbl_lm"_h, "п движ");
+    bool sw1 = r1;
+    bool sw2 = r2;
+    bool man1 = (bool)db[kk::manual1];
+    bool man2 = (bool)db[kk::manual2];
+    if (b.beginRow()) {
+      if (b.Switch("rel1"_h, man1 ? "реле 1 (ручной)" : "реле 1", &sw1,
+                   man1 ? sets::Colors::Orange : sets::Colors::Green)) {
+        db[kk::manual1] = true;
+        db[kk::manval1] = sw1;
+        b.reload();
+      }
+      if (b.Switch("rel2"_h, man2 ? "реле 2 (ручной)" : "реле 2", &sw2,
+                   man2 ? sets::Colors::Orange : sets::Colors::Green)) {
+        db[kk::manual2] = true;
+        db[kk::manval2] = sw2;
+        b.reload();
+      }
+      b.endRow();
+    }
+    if (b.beginButtons()) {
+      if (b.Button("авто 1", man1 ? sets::Colors::Aqua : sets::Colors::Gray)) {
+        db[kk::manual1] = false;
+        b.reload();
+      }
+      if (b.Button("авто 2", man2 ? sets::Colors::Aqua : sets::Colors::Gray)) {
+        db[kk::manual2] = false;
+        b.reload();
+      }
+      b.endButtons();
+    }
+    b.endGroup();
+  }
+
+  if (b.beginRow()) {
+    if (b.beginMenu("настройки")) {
+      if (b.beginMenu("WiFi")) {
+        b.Input(kk::ssid, "ssid");
+        b.Pass(kk::pass, "pass");
+        b.endMenu();
+      }
+      if (b.beginMenu("сетевые")) {
+        b.Input(kk::ip, "ip (пусто = DHCP)");
+        b.Input(kk::route, "route");
+        b.Input(kk::mask, "mask");
+        b.Input(kk::dns, "dns");
+        b.Label("net_hint"_h, "после смены сети — restart");
+        b.endMenu();
+      }
+      if (b.beginMenu("MQTT")) {
+        b.Input(kk::mqtt_address, "mqtt_address");
+        b.Input(kk::mqtt_port, "mqtt_port");
+        b.Input(kk::mqtt_username, "mqtt_username");
+        b.Pass(kk::mqtt_password, "mqtt_password");
+        b.Input(kk::sensor_name, "sensor_name");
+        b.Input(kk::ntp_address, "ntp_address");
+        b.Slider(kk::mqtt_quiet_min, "период при малых изменениях", 1, 60, 1, "мин");
+        if (b.beginMenu("пороги MQTT")) {
+          b.Slider(kk::mqtt_d_t, "температура", 0.1, 5, 0.1, "C");
+          b.Slider(kk::mqtt_d_h, "влажность", 0.5, 15, 0.5, "%");
+          b.Slider(kk::mqtt_d_l, "освещенность", 1, 100, 1, "Lx");
+          b.Slider(kk::mqtt_d_p, "давление", 0.2, 10, 0.1, "мм");
+          b.Slider(kk::mqtt_d_co2, "CO2", 5, 200, 5, "ppm");
+          b.Slider(kk::mqtt_d_tvoc, "tVOC", 5, 200, 5, "");
+          b.Slider(kk::mqtt_d_alt, "высота", 0.5, 20, 0.5, "м");
+          b.endMenu();
+        }
+        if (b.Button("послать текущую инф.=>", sets::Colors::Aqua)) {
+          sendMQTT(true);
+        }
+        b.endMenu();
+      }
+      if (b.beginButtons()) {
+        if (b.Button("clear & restart", sets::Colors::Red)) {
+          db.clear();
+          db.update();
+          ESP.restart();
+        }
+        if (b.Button("restart", sets::Colors::Green)) {
+          ESP.restart();
+        }
+        b.endButtons();
+      }
+      if (b.beginMenu("настройка автоматики")) {
+        if (b.beginMenu("термостат")) {
+          b.Label("lbl_l1"_h, "ниже минимума — нагрев реле1");
+          b.Label("lbl_l2"_h, "выше максимума — охлаждение реле2");
+          b.Slider2(kk::termostat_min, kk::termostat_max, "температура", 10, 35, 1, "C");
+          if (b.beginRow()) {
+            b.Switch(kk::termostat1, "нагрев");
+            b.Switch(kk::termostat2, "охлаждение");
+            b.endRow();
+          }
+          b.endMenu();
+        }
+        if (b.beginMenu("освещение по движению")) {
+          b.Slider(kk::light_on, "порог освещенности", 0, 200, 1, "Lx");
+          b.Slider(kk::light_time, "длительность", 5, 120, 1, "сек");
+          b.Switch(kk::light_on_motion, "включить");
+          if (b.beginRow()) {
+            b.Switch(kk::light1, "реле1");
+            b.Switch(kk::light2, "реле2");
+            b.endRow();
+          }
+          b.endMenu();
+        }
+        if (b.beginMenu("расписание")) {
+          b.Label("sch_help"_h, "вкл реле на период. дни недели или до 3 раз в сутки");
+          buildScheduleSlot(b, 0, "правило 1");
+          buildScheduleSlot(b, 1, "правило 2");
+          buildScheduleSlot(b, 2, "правило 3");
+          b.endMenu();
+        }
+        b.endMenu();
+      }
+      b.endMenu();
+    }
+    b.endRow();
+  }
+}
+
+void update_set(sets::Updater& upd) {
+  char buf[28];
+  snprintf(buf, sizeof(buf), "%u Lx", lux);
+  upd.update("lbl_l"_h, buf);
+  snprintf(buf, sizeof(buf), "%.1f C", temperature);
+  upd.update("lbl_t"_h, buf);
+  snprintf(buf, sizeof(buf), "%.1f %%", humidity);
+  upd.update("lbl_h"_h, buf);
+  snprintf(buf, sizeof(buf), "%u", CO2);
+  upd.update("lbl_CO2"_h, buf);
+  snprintf(buf, sizeof(buf), "%u", tVOC);
+  upd.update("lbl_tVOC"_h, buf);
+  snprintf(buf, sizeof(buf), "%.1f мм", pressure_hg);
+  upd.update("lbl_p_m"_h, buf);
+  snprintf(buf, sizeof(buf), "%.1f hPa", pressure_pa);
+  upd.update("lbl_p_p"_h, buf);
+  snprintf(buf, sizeof(buf), "%.1f m", altitude);
+  upd.update("lbl_a"_h, buf);
+  upd.update("lbl_lm"_h, timeStrLastMotion);
+  upd.update("rel1"_h, r1);
+  upd.update("rel2"_h, r2);
+}
+
+void initDb() {
+  db.init(kk::ssid, "");
+  db.init(kk::pass, "");
+  db.init(kk::ip, "");
+  db.init(kk::route, "");
+  db.init(kk::mask, "");
+  db.init(kk::dns, "");
+  db.init(kk::mqtt_address, "");
+  db.init(kk::mqtt_port, "1883");
+  db.init(kk::mqtt_username, "");
+  db.init(kk::mqtt_password, "");
+  db.init(kk::sensor_name, "/Sensor/main_garage/");
+  db.init(kk::ntp_address, "pool.ntp.org");
+  db.init(kk::mqtt_quiet_min, 5);
+  db.init(kk::mqtt_d_t, 0.8f);
+  db.init(kk::mqtt_d_h, 3.0f);
+  db.init(kk::mqtt_d_l, 10);
+  db.init(kk::mqtt_d_p, 1.0f);
+  db.init(kk::mqtt_d_co2, 10);
+  db.init(kk::mqtt_d_tvoc, 20);
+  db.init(kk::mqtt_d_alt, 2.0f);
+  db.init(kk::termostat1, false);
+  db.init(kk::termostat2, false);
+  db.init(kk::termostat_min, 18);
+  db.init(kk::termostat_max, 30);
+  db.init(kk::light1, false);
+  db.init(kk::light2, false);
+  db.init(kk::light_on, 10);
+  db.init(kk::light_time, 30);
+  db.init(kk::light_on_motion, false);
+  db.init(kk::manual1, false);
+  db.init(kk::manual2, false);
+  db.init(kk::manval1, false);
+  db.init(kk::manval2, false);
+
+  const size_t en[] = {kk::s0_en, kk::s1_en, kk::s2_en};
+  const size_t rel[] = {kk::s0_rel, kk::s1_rel, kk::s2_rel};
+  const size_t mode[] = {kk::s0_mode, kk::s1_mode, kk::s2_mode};
+  const size_t days[] = {kk::s0_days, kk::s1_days, kk::s2_days};
+  const size_t dur[] = {kk::s0_dur, kk::s1_dur, kk::s2_dur};
+  const size_t t0[] = {kk::s0_t0, kk::s1_t0, kk::s2_t0};
+  const size_t t1[] = {kk::s0_t1, kk::s1_t1, kk::s2_t1};
+  const size_t t2[] = {kk::s0_t2, kk::s1_t2, kk::s2_t2};
+  for (int i = 0; i < SCHED_SLOTS; i++) {
+    db.init(en[i], false);
+    db.init(rel[i], (uint8_t)0);
+    db.init(mode[i], (uint8_t)0);
+    db.init(days[i], (uint8_t)0x1F);
+    db.init(dur[i], 30);
+    db.init(t0[i], (uint32_t)(8 * 3600));
+    db.init(t1[i], (uint32_t)(12 * 3600));
+    db.init(t2[i], (uint32_t)(18 * 3600));
+  }
+  db.update();
+}
+
+void printStoredSettings() {
+  Serial.println("Stored settings:");
+  Serial.println(String("  Wi-Fi SSID: ") + value(kk::ssid));
+  Serial.println(String("  Wi-Fi password: ") +
+                 (value(kk::pass).isEmpty() ? "empty" : "configured"));
+  Serial.println(String("  Static IP: ") + (value(kk::ip).isEmpty() ? "DHCP" : value(kk::ip)));
+  Serial.println(String("  MQTT host: ") + value(kk::mqtt_address));
+  Serial.println(String("  MQTT root: ") + value(kk::sensor_name));
+}
+
+void initial_device() {
+  if (hwReady) return;
+  Serial.printf("Init sensors, heap=%u\n", ESP.getFreeHeap());
   pinMode(PIR_PIN, INPUT);
   attachInterrupt(digitalPinToInterrupt(PIR_PIN), detectMotion, RISING);
  
-  /**/
-  // Инициализация датчиков
-  //Wire.begin();
-  Wire.begin(D2, D1);  // SDA, SCL
-  Wire.setClock(100000); // Устанавливаем частоту 100 кГц
-  CCS811_Sensor.begin(); 
-  delay(1000); // Задержка 1 секунда
-  if (CCS811_Sensor.begin() == false) {
-    Serial.println(CCS811_Sensor.begin());
-    Serial.println("CCS811 error. Please check wiring. Freezing...");
-    //while (1);
-  }
-  else  
-  {
-    Serial.println("CCS811 initialized successfully.");
-  }
-  if (!bme.begin(0x76)) {
-    Serial.println("Could not find a valid BME280 sensor, check wiring!");
-    //while (1);
-  }
-  else  
-  {
-    Serial.println("BME280 sensor initialized successfully.");
-  }
-  while (myBH1750.begin() != true)
-  {
-    Serial.println(F("ROHM BH1750FVI is not present"));    //(F()) saves string to flash & keeps dynamic memory free
-    delay(5000);
-  }
-  myBH1750.setCalibration(1.06);                           //call before "readLightLevel()", 1.06=white LED & artifical sun
-  myBH1750.setSensitivity(1.00);                           //call before "readLightLevel()", 1.00=no optical filter in front of the sensor
-  myBH1750.setResolution(BH1750_CONTINUOUS_HIGH_RES_MODE); //call before "readLightLevel()", continuous measurement with 1.00 lux resolution
-  delay(1000); // Задержка 1 секунда
-  /*  
-*/
+  Wire.begin(D2, D1);
+  Wire.setClock(100000);
 
+  displayOk = display.begin(SSD1306_SWITCHCAPVCC, 0x3C);
+  if (!displayOk) Serial.println(F("SSD1306 not found"));
+  else {
+    display.clearDisplay();
+    display.display();
+  }
+
+  ccsOk = ccs811.begin();
+  Serial.println(ccsOk ? "CCS811 ok" : "CCS811 error");
+  bmeOk = bme.begin(0x76);
+  Serial.println(bmeOk ? "BME280 ok" : "BME280 error");
+  lightOk = bh1750.begin();
+  if (lightOk) {
+    bh1750.setCalibration(1.06);
+    bh1750.setSensitivity(1.00);
+    bh1750.setResolution(BH1750_CONTINUOUS_HIGH_RES_MODE);
+    Serial.println("BH1750 ok");
+  } else {
+    Serial.println("BH1750 error");
+  }
+  hwReady = true;
+  Serial.printf("Sensors ready, heap=%u\n", ESP.getFreeHeap());
+}
+
+void onWifiConnect();
+
+void ensureAp() {
+  WiFiMode_t mode = WiFi.getMode();
+  if (mode == WIFI_AP || mode == WIFI_AP_STA) {
+    if (WiFi.softAPIP()[0] != 0) return;
+  }
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP("SensorAP");
+  Serial.print("AP on ");
+  Serial.println(WiFi.softAPIP());
+}
+
+void wifiWatch() {
+  if (WiFiConnector.connecting()) return;
+
+  String ssid = value(kk::ssid);
+  if (ssid.isEmpty()) {
+    ensureAp();
+    return;
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    if (WiFi.getMode() == WIFI_AP || WiFi.getMode() == WIFI_AP_STA) {
+      WiFi.softAPdisconnect(true);
+      WiFi.mode(WIFI_STA);
+      Serial.println("AP off");
+    }
+    if (!wifiStaOk) onWifiConnect();
+    return;
+  }
+
+  bool lostNow = wifiStaOk;
+  wifiStaOk = false;
+  ensureAp();
+  if (!lostNow && lastWifiRetry != 0 && millis() - lastWifiRetry < WIFI_RETRY_MS) return;
+  lastWifiRetry = millis();
+  Serial.println("WiFi retry STA");
+  applyStaticIp();
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.begin(ssid.c_str(), value(kk::pass).c_str());
+}
+
+void onWifiConnect() {
+  wifiStaOk = true;
+  Serial.print("Connected. Local IP: ");
+  Serial.println(WiFi.localIP());
+  ntpHost = value(kk::ntp_address);
+  if (ntpHost.length()) timeClient.setPoolServerName(ntpHost.c_str());
+  timeClient.begin();
+  timeClient.update();
+  lastNtp = millis();
+  mqttConnect();
+  if (!hwReady && !sett.focused()) initial_device();
 }
 
 void setup() {
   Serial.begin(115200);
-  Serial.println();
-  Serial.println("Weather Station Example");
-  delay(2000);
+  delay(200);
+  Serial.println("\nWeather station starting");
+  snprintf(mqttClientId, sizeof(mqttClientId), "sensor-%08X", ESP.getChipId());
 
-  // ======== DATABASE ========
+  pinMode(PIN_R1, OUTPUT);
+  pinMode(PIN_R2, OUTPUT);
+  digitalWrite(PIN_R1, HIGH);
+  digitalWrite(PIN_R2, HIGH);
+
   LittleFS.begin();
   db.begin();
-  db.clear();
-  db.init(kk::ssid             , "HarrySmithHome"   );
-  db.init(kk::pass             , "f78c0477"         );
-  db.init(kk::ip               , "192.168.1.55"    );
-  db.init(kk::route            , "192.168.1.1"      );
-  db.init(kk::mask             , "255.255.255.0"    );
-  db.init(kk::dns              , "192.168.1.1"      );
-  db.init(kk::mqtt_address     , "192.168.1.92"     );
-  db.init(kk::mqtt_port        , "1883"             );
-  db.init(kk::mqtt_username    , "true"             );
-  db.init(kk::mqtt_password    , "true"             );
-  db.init(kk::sensor_name      , "/Sensor/main_garage/" );
-  db.init(kk::ntp_address      , "pool.ntp.org"     );
-  db.init(kk::termostat1       , (bool)0            );  // реле 1 
-  db.init(kk::termostat2       , (bool)0            );  // реле 2
-  db.init(kk::termostat_min    , 18                 );  // минимальная температура    
-  db.init(kk::termostat_max    , 30                 );  // максимальная температура
-  db.init(kk::light1           , (bool)0            );  // реле 1 освещение
-  db.init(kk::light2           , (bool)0            );  // реле 2 освещение
-  db.init(kk::light_on         , 10                 );  // время включения освещения по движению
-  db.init(kk::light_time       , 30                 );  // время включения освещения по движению
-  db.init(kk::light_on_motion  , (bool)0            );  // освещение по движению
-  db.dump(Serial);
-  db.update();
-  db.dump(Serial);
-  // читаем логин пароль из db
-  Serial.println("db is read");
-  // пытаемся подключиться
-  Serial.print("Connect in db: ");
-  Serial.print(db[kk::ssid]);
-  Serial.print(" with pass: ");
-  Serial.println(db[kk::pass]);
-  if (isValidIPAddress(db[kk::ip]) && isValidIPAddress(db[kk::route]) && isValidIPAddress(db[kk::mask]) && isValidIPAddress(db[kk::dns])) {
-    String ip_str = String(db[kk::ip]);
-    IPAddress my_ip;
-    my_ip.fromString(ip_str);
+  initDb();
+  printStoredSettings();
 
-    String route_str = String(db[kk::route]);
-    IPAddress my_route; 
-    my_route.fromString(route_str);
-
-    String mask_str = String(db[kk::mask]);
-    IPAddress my_mask;
-    my_mask.fromString(mask_str);
-
-    String dns_str = String(db[kk::dns]);
-    IPAddress my_dns;
-    my_dns.fromString(dns_str);
-
-    WiFi.config(my_ip,my_route,my_mask,my_dns);
-    Serial.println("IP-адрес корректный");
-  } else {
-    Serial.println("IP-адрес некорректный");
-  }
-  WiFi.mode(WIFI_AP_STA);
-  WiFi.begin(db[kk::ssid], db[kk::pass]);
-  uint8_t tries = 20;
-  while (WiFi.status() != WL_CONNECTED) {
-      delay(500);
-      Serial.print(".");
-      if (!--tries) break;
-  }
-  Serial.println();
-  Serial.print("WiFi.status(): ");
-  Serial.println(WiFi.status());
-  Serial.println(WiFi.status() == WL_CONNECTED);
-  //if (tries!=0)
-  if (WiFi.status() == WL_CONNECTED)
-  {
-    Serial.print("Connected. Local IP: ");
-    Serial.println(WiFi.localIP());
-    Serial.printf("RSSI: %d dBm\n", WiFi.RSSI());
-    String mqtt_conn="";
-    if (mqtt_used) {
-      // Извлечение параметров из базы данных
-      String mqtt_address = String(db[kk::mqtt_address]);
-      int mqtt_port = String(db[kk::mqtt_port]).toInt();
-      String mqtt_username = String(db[kk::mqtt_username]);
-      String mqtt_password = String(db[kk::mqtt_password]);
-
-      // Установка сервера и порта
-      client.begin(mqtt_address.c_str(), mqtt_port, net);
-      Serial.print("\nConnecting to MQTT...");
-      int mqtt_con = 30;
-      while (!client.connect("ClientID", mqtt_username.c_str(), mqtt_password.c_str()) && mqtt_con > 0) {
-          Serial.print(mqtt_con);
-          Serial.print(".");
-          mqtt_con--;
-          delay(500);
-      }
-      if (mqtt_con > 0) {mqtt_con = 30; mqtt_conn = "connect";} else {mqtt_used = false; mqtt_conn = "disconnect";}
-    }
-    Serial.println(mqtt_conn);    
-    // Инициализация NTP
-    timeClient.begin();
-    Serial.println("--------------");
-    initial_device();
-    Serial.println("--------------");
-
-    Serial.println();
-    Serial.println("Start program!!");
-  }
-  else  
-  {
+  WiFi.persistent(false);
+  WiFi.setSleepMode(WIFI_NONE_SLEEP);
+  applyStaticIp();
+  WiFiConnector.setName("SensorAP");
+  WiFiConnector.closeAP(true);
+  WiFiConnector.connect(value(kk::ssid), value(kk::pass));
+  WiFiConnector.onConnect(onWifiConnect);
+  WiFiConnector.onError([]() {
       Serial.print("WiFi error. AP IP: ");
       Serial.println(WiFi.softAPIP());
-  }
-  // ======== SETTINGS ========
-  sett.begin();
+  });
+
+  sett.useAutoUpdates(false);
+  sett.config.pingTout = 0;
+  sett.config.updateTout = 2000;
+  sett.setPacketSize(512);
+  sett.setUpdatePeriod(2000);
+  sett.setCustom(KUZIA_JS, sizeof(KUZIA_JS) - 1);
+  sett.begin(false);
   sett.onBuild(build_set);
   sett.onUpdate(update_set);
+  Serial.printf("Free heap: %u  AP: %s\n", ESP.getFreeHeap(), WiFi.softAPIP().toString().c_str());
+}
+
+void loop() {
+  sett.tick();
+  db.tick();
+  WiFiConnector.tick();
+  wifiWatch();
+  mqttTick();
+  ntpTick();
+
+  if (!hwReady && !sett.focused() && millis() > 5000) {
+    initial_device();
+  }
+
+  if (hwReady) {
+    handleMotion();
+    if (millis() - timerSensor >= SENSOR_PERIOD_MS) {
+      timerSensor = millis();
+      readSensors();
+    }
+  }
+  runAutomation();
+  if (hwReady && !sett.focused() && millis() - timerDisplay >= DISPLAY_PERIOD_MS) {
+    timerDisplay = millis();
+    updateDisplay();
+  }
+  yield();
 }
