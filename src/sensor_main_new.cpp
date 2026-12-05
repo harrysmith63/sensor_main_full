@@ -22,7 +22,7 @@
 #define SCREEN_HEIGHT 64
 #define OLED_RESET -1
 #define CCS811_ADDR 0x5A
-#define SEALEVELPRESSURE_HPA 1039.81f
+#define SEALEVEL_DEFAULT_HPA 1003.43f
 #define SCHED_SLOTS 3
 #define DAILY_TIMES 3
 #define SENSOR_PERIOD_MS 6000UL
@@ -87,6 +87,7 @@ DB_KEYS(kk,
         ssid, pass, ip, route, mask, dns,
         mqtt_address, mqtt_port, mqtt_username, mqtt_password, sensor_name, ntp_address, mqtt_quiet_min,
         mqtt_d_t, mqtt_d_h, mqtt_d_l, mqtt_d_p, mqtt_d_co2, mqtt_d_tvoc, mqtt_d_alt,
+        sealevel,
         termostat1, termostat2, termostat_min, termostat_max,
         light1, light2, light_on, light_time, light_on_motion,
         manual1, manual2, manval1, manval2,
@@ -378,7 +379,9 @@ void readSensors() {
     float pa = bme.readPressure();
     pressure_pa = pa / 100.0f;
     pressure_hg = pa * 0.00750063755419211f;
-    altitude = bme.readAltitude(SEALEVELPRESSURE_HPA);
+    float p0 = (float)db[kk::sealevel];
+    if (p0 < 800.0f || p0 > 1100.0f) p0 = SEALEVEL_DEFAULT_HPA;
+    altitude = bme.readAltitude(p0);
   }
   if (ccsOk) {
     ccs811.setEnvironmentalData(humidity, temperature);
@@ -542,6 +545,10 @@ void build_set(sets::Builder& b) {
         b.Label("net_hint"_h, "после смены сети — restart");
         b.endMenu();
       }
+      if (b.beginMenu("высота")) {
+        b.Number(kk::sealevel, "давление на ур. моря, гПа", nullptr, 800, 1100);
+        b.endMenu();
+      }
       if (b.beginMenu("MQTT")) {
         b.Input(kk::mqtt_address, "mqtt_address");
         b.Input(kk::mqtt_port, "mqtt_port");
@@ -658,6 +665,7 @@ void initDb() {
   db.init(kk::mqtt_d_co2, 10);
   db.init(kk::mqtt_d_tvoc, 20);
   db.init(kk::mqtt_d_alt, 2.0f);
+  db.init(kk::sealevel, SEALEVEL_DEFAULT_HPA);
   db.init(kk::termostat1, false);
   db.init(kk::termostat2, false);
   db.init(kk::termostat_min, 18);
