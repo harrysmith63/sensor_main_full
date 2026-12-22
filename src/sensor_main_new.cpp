@@ -43,12 +43,17 @@ class SensorSettings : public SettingsESP {
 };
 
 GyverDBFile db(&LittleFS, "/sensor.db");
-SensorSettings sett("Датчик", &db);
+SensorSettings sett("Датчик в гараже", &db);
 
-// Runs when custom.js is parsed: logo only while the header title is "Датчик".
+// Runs when custom.js is parsed: logo only while the header title is "Датчик в гараже",
+// browser tab icon is the same as on 192.168.1.67 (embedded, no LittleFS file needed).
 static const char KUZIA_JS[] PROGMEM = R"JS(
 class KuziaLogo extends WidgetBase{
 static boot=(function(){
+let l=document.querySelector('link[rel="icon"]');
+if(!l){l=document.createElement("link");l.rel="icon";document.head.appendChild(l);}
+l.type="image/x-icon";
+l.href="data:image/x-icon;base64,AAABAAEAEBAAAAEAIABoBAAAFgAAACgAAAAQAAAAIAAAAAEAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB7iY8EfYySEgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADtETgJhhZdKdaOyrn6VpkIAAAAAg6CvfIuuvPZwnrHWa5epglVyeQYAAAAAAAAAAAAAAAAAAAAAAAAAAHSCjgZplKqmfK3F/5Obqf+XlbPAISCFimdkrNRzbqj/aX6u/HSjuJBde4UIAAAAAAAAAAAAAAAAAAAAAAAAAABMV18Cc6GzVHKRqE4aF3v2ExKa/ykjpP8pIq3/SkG9/zs4h9xaU3QMAAAAAAAAAAIAAAAAAAAAAAAAAAAAAAAAd4KRci4xcb5KSJamLi+I7ignnf8kIZ7/LSmt/0A6tP8aGX7aODaSrh8chcxlb4mkAgEGAgAAAAAAAAAAAAAAAExSbxAdHG9mKSiU3kVEnf9GSKf/PD6h/zQxp/8zMar/MS6i/1xatepwa6+cS1ByPAAAAAAAAAAAAAAAAAAAAAAAAAAAidHWDGqyujRmeq7GiJi8/6G70f+myO3/hqTX/2Wgwv940NjKcM3PmH20tBwAAAAAAAAAAAAAAAAAAAAAksbKNlLN07JCzNv6nr3Y/7HL2P+1z93/k6GV/4S+y/8h0dv/HNLZ/zLO1/9txsuoeKWkCAAAAAAAAAAAa6utHFfO0+on09v/Gdbf/0ulov+r1+v/odz1/03P4P8S19//ENPb/xDS2v8Uztf/TMfO4Ie4uh4AAAAAAAAAAGK2tz4vzNXsDM3X/xLT3P8J1N3/EsfS/xDE0P8J097/Ddbg/w7S3f8N1t7/KdHa/2HBxph9n58EAAAAAAAAAABxwMAWMcbMvBDR3v8L1t3/DtHb/wzP2P8MydT/DNLd/AjU3v8L1t//INXf/0LL0rpiur4UAAAAAAAAAAAAAAAAj7i6DGDEyXw11d76C9Td/w7U3v8Q1d3/M9jf5lLW3U5O3OOYWt/ktmTb4XR9wMI2nbu+AgAAAAAAAAAAAAAAAAAAAAB9vsA2MMHKejfN1bg50NaeQcPKVHW5uy4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACZuLkGAAAAAJ2ysAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA//8AAP//AAD7jwAA4A8AAPgfAADgAwAA8AcAAPgHAADgAwAAwAMAAMADAADABwAA4J8AAPP/AAD//wAA//8AAA==";
 const place=()=>{
 if(document.getElementById("kuzia-logo"))return;
 const title=document.querySelector(".header .nav span");
@@ -61,7 +66,7 @@ i.src=src();
 title.parentNode.insertBefore(i,title);
 const sync=()=>{
 if(!i.src||i.src.indexOf("kuzia")<0)i.src=src();
-i.style.display=title.innerText==="Датчик"?"inline":"none";
+i.style.display=title.innerText==="Датчик в гараже"?"inline":"none";
 };
 sync();
 new MutationObserver(sync).observe(title,{childList:true,characterData:true,subtree:true});
